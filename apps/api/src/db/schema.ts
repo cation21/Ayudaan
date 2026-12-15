@@ -35,7 +35,28 @@ export const postStatusEnum = pgEnum("post_status", [
   "flagged",
 ]);
 
+// A post's money is requested in steps (milestones). Exactly one step is
+// "current" at a time: open (being worked on), proof_submitted (proof
+// uploaded, waiting for an admin), or rejected (proof not accepted, upload
+// again). Approving it marks it approved and opens the next locked step.
+export const milestoneStatusEnum = pgEnum("milestone_status", [
+  "locked",
+  "open",
+  "proof_submitted",
+  "approved",
+  "rejected",
+]);
+
 export const grantModeEnum = pgEnum("grant_mode", ["direct", "application"]);
+
+export const orgDocumentTypeEnum = pgEnum("org_document_type", ["darpan", "12a", "80g", "csr1", "other"]);
+
+export const orgDocumentStatusEnum = pgEnum("org_document_status", ["pending", "approved", "rejected"]);
+
+// Where an organization is in the admin review: waiting, approved, or
+// rejected (with the reason in reviewNote, shown to the org so it can fix
+// its documents and upload again, which puts it back to pending).
+export const orgReviewStatusEnum = pgEnum("org_review_status", ["pending", "approved", "rejected"]);
 
 export const grantApplicationStatusEnum = pgEnum("grant_application_status", [
   "submitted",
@@ -70,7 +91,27 @@ export const organizations = pgTable("organizations", {
   verificationTier: verificationTierEnum("verification_tier")
     .notNull()
     .default("unverified"),
+  reviewStatus: orgReviewStatusEnum("review_status").notNull().default("pending"),
+  reviewNote: text("review_note"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+// Registration papers an organization uploads when it signs up (Darpan,
+// 12A, 80G, CSR-1), reviewed by an admin before the org is verified.
+// documentHash is the sha256 of the file bytes, so a swapped file is
+// detectable.
+export const orgDocuments = pgTable("org_documents", {
+  id: serial("id").primaryKey(),
+  organizationId: integer("organization_id")
+    .notNull()
+    .references(() => organizations.id),
+  docType: orgDocumentTypeEnum("doc_type").notNull(),
+  docNumber: varchar("doc_number", { length: 64 }),
+  documentUrl: text("document_url").notNull(),
+  documentHash: varchar("document_hash", { length: 64 }).notNull(),
+  status: orgDocumentStatusEnum("status").notNull().default("pending"),
+  reviewNote: text("review_note"),
+  uploadedAt: timestamp("uploaded_at").notNull().defaultNow(),
 });
 
 // Scoped role within one organization — Reviewer vs Org Admin (spec
@@ -127,11 +168,38 @@ export const ledgerEntries = pgTable("ledger_entries", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
+// The steps of a post, in order (seq 1, 2, 3...). Their amounts add up to
+// the post's requestedAmount. How much each step has raised isn't stored:
+// donations fill steps in order, so it's worked out from the post's
+// raisedAmount (see services/milestones.ts).
+export const milestones = pgTable(
+  "milestones",
+  {
+    id: serial("id").primaryKey(),
+    postId: integer("post_id")
+      .notNull()
+      .references(() => posts.id),
+    seq: integer("seq").notNull(),
+    title: varchar("title", { length: 255 }).notNull(),
+    amount: numeric("amount", { precision: 14, scale: 2 }).notNull(),
+    status: milestoneStatusEnum("status").notNull().default("locked"),
+    reviewNote: text("review_note"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    onePerSeq: uniqueIndex("milestones_post_seq_unique").on(table.postId, table.seq),
+  })
+);
+
 export const proofOfUse = pgTable("proof_of_use", {
   id: serial("id").primaryKey(),
   postId: integer("post_id")
     .notNull()
     .references(() => posts.id),
+  // Which step this proof is for.
+  milestoneId: integer("milestone_id")
+    .notNull()
+    .references(() => milestones.id),
   documentUrl: text("document_url").notNull(),
   documentHash: varchar("document_hash", { length: 64 }).notNull(),
   verifiedByCommunity: boolean("verified_by_community").notNull().default(false),
@@ -225,4 +293,21 @@ export const chainAnchors = pgTable("chain_anchors", {
   batchStartLedgerId: integer("batch_start_ledger_id").notNull(),
   batchEndLedgerId: integer("batch_end_ledger_id").notNull(),
   anchoredAt: timestamp("anchored_at"),
+});
+
+// Who did what, when and why, for every admin action (spec section 9:
+// verification changes, payout freezes and overrides are logged with
+// actor, timestamp and reason). Append-only: the migration adds a trigger
+// that rejects UPDATE and DELETE. Write only through logAdminAction().
+export const adminActions = pgTable("admin_actions", {
+  id: serial("id").primaryKey(),
+  // "dev" = the env-file admin login today; "staff" once BUILD-PLAN 2.10
+  // adds real staff accounts.
+  actorType: varchar("actor_type", { length: 16 }).notNull(),
+  actor: varchar("actor", { length: 255 }).notNull(),
+  action: varchar("action", { length: 64 }).notNull(),
+  targetType: varchar("target_type", { length: 32 }).notNull(),
+  targetId: integer("target_id").notNull(),
+  reason: text("reason").notNull(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
 });
